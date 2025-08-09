@@ -3,6 +3,20 @@ local M = {}
 local api = vim.api
 local fn = vim.fn
 
+-- 日志工具函数
+local function log(msg, level)
+  level = level or vim.log.levels.INFO
+  vim.notify("[FIM] " .. msg, level, {
+    title = "FIM Completion"
+  })
+end
+
+local function debug(...)
+  if vim.g.fim_debug then
+    log(string.format(...), vim.log.levels.DEBUG)
+  end
+end
+
 -- 默认配置
 local config = {
   endpoint = "http://localhost:1234/v1/chat/completions",
@@ -20,6 +34,7 @@ local completion_memory = {}
 -- 设置配置
 function M.setup(opts)
   config = vim.tbl_deep_extend("force", config, opts or {})
+  log(string.format("配置已更新: endpoint=%s, model=%s", config.endpoint, config.model))
 end
 
 -- 添加到记忆队列
@@ -61,10 +76,12 @@ end
 -- 发起补全请求
 local function request_completion(prompt, on_result)
   if not config.enabled then
+    log("补全功能已禁用", vim.log.levels.WARN)
     on_result(nil)
     return
   end
 
+  debug("准备请求补全，prompt长度: %d", #prompt)
   local curl = require("plenary.curl")
 
   local body = {
@@ -82,15 +99,20 @@ local function request_completion(prompt, on_result)
     },
     callback = function(response)
       if response.status == 200 then
+        debug("请求成功，状态码: %d", response.status)
         local data = vim.fn.json_decode(response.body)
         local text = data.choices[1].text or ""
-        -- 添加到记忆
+        debug("收到补全内容: %s", string.sub(text, 1, 50) .. (#text > 50 and "..." or ""))
+        
         if text ~= "" then
           add_to_memory(text)
+          debug("已添加到记忆，当前记忆大小: %d", #completion_memory)
         end
         on_result(text)
       else
-        print("FIM 请求失败:", response.status)
+        log(string.format("请求失败: 状态码=%d, 响应=%s", 
+            response.status, response.body or "无响应"), 
+            vim.log.levels.ERROR)
         on_result(nil)
       end
     end,
@@ -100,8 +122,12 @@ end
 -- 注册补全源
 function M.attach_fim_completion(client, bufnr)
   if not config.enabled then
+    log("补全功能已禁用，跳过挂载", vim.log.levels.WARN)
     return
   end
+  
+  log(string.format("正在为缓冲区 %d 挂载 FIM 补全 (客户端: %s)", 
+      bufnr, client.name))
 
   -- 注册补全源
   vim.lsp.completion.enable(true, client.id, bufnr, {
