@@ -20,4 +20,14 @@ vim.api.nvim_create_user_command('FIMShowMemory', function()
   completion.show_memory()
 end, {})
 
+-- 添加补全完成检测
+vim.api.nvim_create_autocmd("CompleteDone", {
+    callback = function()
+        local completed_item = vim.v.completed_item
+        if completed_item and completed_item.user_data and completed_item.user_data.source == "fim-plugin" then
+            print("[FIM] 检测到插件触发的补全完成")
+        end
+    end
+})
+
 return completion

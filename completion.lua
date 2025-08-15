@@ -80,6 +80,10 @@ local function request_completion(prompt, on_result)
         on_result(nil)
         return
     end
+    
+    -- 添加文件类型调试信息
+    local filetype = vim.bo.filetype
+    debug("触发FIM补全 (文件类型: %s)", filetype)
 
     debug("准备请求补全，prompt长度: %d", #prompt)
     local curl = require("plenary.curl")
@@ -156,6 +160,10 @@ function M.attach_fim_completion(client, bufnr)
             if completion_text and completion_text ~= "" then
                 local item = {
                     label = "[FIM] " .. string.sub(completion_text, 1, 20) .. "...",
+                    user_data = {
+                        source = "fim-plugin",
+                        timestamp = os.time()
+                    },
                     kind = 1, -- Text
                     detail = "FIM Completion (Local LLM)",
                     documentation = {
@@ -192,6 +200,20 @@ function M.clear_memory()
 end
 
 -- 显示记忆内容
+function M.check_completion_source()
+    local completed_item = vim.v.completed_item
+    if not completed_item then
+        print("没有找到最近完成的补全项")
+        return
+    end
+    
+    if completed_item.user_data and completed_item.user_data.source == "fim-plugin" then
+        print("最后一次补全来自FIM插件")
+    else
+        print("最后一次补全来自其他来源 (可能是LSP)")
+    end
+end
+
 function M.show_memory()
     if #completion_memory == 0 then
         print("No completion memory")
