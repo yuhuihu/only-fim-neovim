@@ -81,7 +81,6 @@ local function request_completion(prompt, on_result)
         return
     end
     
-    local sysprompt = "You are a FIM (Fill-In-the-Middle) assistant.  The user will provide a text snippet that contains a special <FILL> token. Your only job is to replace <FILL> with the most plausible continuation that makes the entire snippet coherent and complete.  Return **only** the replacement text, without repeating the prefix or suffix, and without any explanation."
     -- 添加文件类型调试信息
     local filetype = vim.bo.filetype
     debug("触发FIM补全 (文件类型: %s)", filetype)
@@ -89,10 +88,18 @@ local function request_completion(prompt, on_result)
     debug("准备请求补全，prompt长度: %d", #prompt)
     local curl = require("plenary.curl")
 
-    -- 增加 sysprompt. AI!
     local body = {
         model = config.model,
-        prompt = prompt,
+        messages = {
+            {
+                role = "system",
+                content = "You are a FIM (Fill-In-the-Middle) assistant.  The user will provide a text snippet that contains a special <FILL> token. Your only job is to replace <FILL> with the most plausible continuation that makes the entire snippet coherent and complete.  Return **only** the replacement text, without repeating the prefix or suffix, and without any explanation."
+            },
+            {
+                role = "user",
+                content = prompt
+            }
+        },
         max_tokens = config.max_tokens,
         temperature = config.temperature,
         stop = { "<PRE>", "<SUF>", "<MID>", "</MEMORY>" },
@@ -113,7 +120,7 @@ local function request_completion(prompt, on_result)
             if response.status == 200 then
                 debug("请求成功，状态码: %d", response.status)
                 local data = vim.fn.json_decode(response.body)
-                local text = data.choices[1].text or ""
+                local text = data.choices[1].message.content or ""
                 debug("收到补全内容: %s", string.sub(text, 1, 50) .. (#text > 50 and "..." or ""))
 
                 if text ~= "" then
