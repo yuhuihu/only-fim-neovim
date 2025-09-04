@@ -89,7 +89,7 @@ local function request_completion(prompt, on_result)
     debug("准备请求补全，prompt长度: %d", #prompt)
     local curl = require("plenary.curl")
 
-    -- 增加 sysprompt AI!
+    -- 增加 sysprompt. AI!
     local body = {
         model = config.model,
         prompt = prompt,
