@@ -70,11 +70,17 @@ Add the source to your nvim-cmp configuration:
 
 ```lua
 local cmp = require('cmp')
-
+cmp.register_source('fim_completion', require('fim-completion.cmp_source').new())
 cmp.setup({
     sources = {
         { name = 'fim-completion' },
         -- Other sources...
+        experimental = {
+            ghost_text = {
+                enabled = true,
+                hl_group = 'Comment', -- 或使用 'CmpGhostText'
+            }
+        },
     },
 })
 ```
