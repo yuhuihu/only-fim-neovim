@@ -5,12 +5,15 @@ local M = {}
 local api = vim.api
 local fn = vim.fn
 
--- 日志工具函数 (Logging utilities - no changes needed)
+-- 日志工具函数 (Logging utilities - FIXED for async context)
 local function log(msg, level)
     level = level or vim.log.levels.INFO
-    vim.notify("[FIM] " .. msg, level, {
-        title = "FIM Completion"
-    })
+    -- ✅ 使用 vim.schedule 将通知推迟到主事件循环
+    vim.schedule(function()
+        vim.notify("[FIM] " .. msg, level, {
+            title = "FIM Completion"
+        })
+    end)
 end
 
 local function debug(...)
@@ -19,7 +22,7 @@ local function debug(...)
     end
 end
 
--- 默认配置 (Default config - no changes needed)
+-- 默认配置 (Default config)
 local config = {
     endpoint = "http://localhost:1234/v1/chat/completions",
     model = "qwen2.5-coder-3b-instruct-mlx",
@@ -28,17 +31,20 @@ local config = {
     context_window = 4096,
     memory_size = 8,
     enabled = true,
+    max_context_lines = 50,      -- 最多50行（前后各25行）
+    max_context_chars = 2000,    -- 最多2000字符
+    memory_size = 3,             -- 减少记忆数量
 }
 
 local completion_memory = {}
 
--- 设置配置 (Setup function - no changes needed)
+-- 设置配置 (Setup function)
 function M.setup(opts)
     config = vim.tbl_deep_extend("force", config, opts or {})
     log(string.format("配置已更新: endpoint=%s, model=%s", config.endpoint, config.model))
 end
 
--- 添加到记忆队列 (Add to memory - no changes needed)
+-- 添加到记忆队列 (Add to memory)
 local function add_to_memory(text)
     table.insert(completion_memory, 1, text)
     if #completion_memory > config.memory_size then
@@ -46,18 +52,51 @@ local function add_to_memory(text)
     end
 end
 
--- 构造 FIM Prompt (Get FIM prompt - REVISED)
+-- fim-completion/lua/fim-completion/completion.lua
+
+
+-- 智能截断上下文
+local function truncate_context(prefix, suffix)
+    local lines_before = vim.split(prefix, "\n")
+    local lines_after = vim.split(suffix, "\n")
+    
+    -- ✅ 限制行数：只取光标前后各 N/2 行
+    local max_lines_before = math.floor(config.max_context_lines / 2)
+    local max_lines_after = config.max_context_lines - max_lines_before
+    
+    if #lines_before > max_lines_before then
+        lines_before = vim.list_slice(lines_before, #lines_before - max_lines_before + 1, #lines_before)
+        prefix = table.concat(lines_before, "\n")
+    end
+    
+    if #lines_after > max_lines_after then
+        lines_after = vim.list_slice(lines_after, 1, max_lines_after)
+        suffix = table.concat(lines_after, "\n")
+    end
+    
+    -- ✅ 限制字符数：如果还超长，从远端截断
+    if #prefix + #suffix > config.max_context_chars then
+        local excess = #prefix + #suffix - config.max_context_chars
+        if #prefix > #suffix then
+            prefix = prefix:sub(excess + 1)
+        else
+            suffix = suffix:sub(1, #suffix - excess)
+        end
+    end
+    
+    return prefix, suffix
+end
+
+-- 构造 FIM Prompt（优化版）
 local function get_fim_prompt()
     local bufnr = api.nvim_get_current_buf()
     local cursor = api.nvim_win_get_cursor(0)
-    local row, col = cursor[1], cursor[2] -- row is 1-based, col is 0-based
+    local row, col = cursor[1], cursor[2]
 
-    -- Correctly get prefix: all lines before the cursor line + part of the current line
     local prefix_lines = api.nvim_buf_get_lines(bufnr, 0, row - 1, false)
     local current_line = api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
     table.insert(prefix_lines, current_line:sub(1, col))
 
-    -- Correctly get suffix: part of the current line + all lines after
     local suffix_lines = {}
     local suffix_of_current_line = current_line:sub(col + 1)
     if suffix_of_current_line ~= "" then
@@ -68,13 +107,21 @@ local function get_fim_prompt()
 
     local prefix = table.concat(prefix_lines, "\n")
     local suffix = table.concat(suffix_lines, "\n")
+    
+    -- ✅ 应用智能截断
+    prefix, suffix = truncate_context(prefix, suffix)
+    debug("截断后上下文大小: prefix=%d chars, suffix=%d chars", #prefix, #suffix)
 
+    -- ✅ 简化 memory_context，只显示数量
     local memory_context = ""
     if #completion_memory > 0 then
-        memory_context = "Here are some previous completions for context:\n" .. table.concat(completion_memory, "\n---\n") .. "\n\n"
+        memory_context = string.format("Previous completions (%d items):\n", #completion_memory)
+        for i, mem in ipairs(completion_memory) do
+            memory_context = memory_context .. string.format("- [%d] %s\n", i, mem:sub(1, 30):gsub("\n", " ") .. "...")
+        end
+        memory_context = memory_context .. "\n"
     end
 
-    -- Construct a natural language prompt for a chat model
     local prompt = string.format(
         "%sComplete the following code. The code before <cursor> is the prefix, and the code after <cursor> is the suffix. Provide only the code that should go in place of <cursor>.\n\n<PREFIX>\n%s\n</PREFIX>\n\n<SUFFIX>\n%s\n</SUFFIX>",
         memory_context,
@@ -85,18 +132,17 @@ local function get_fim_prompt()
 end
 
 
--- 发起补全请求 (Request completion - modified to use the cmp callback and new prompt)
-local function request_completion(prompt, on_result_callback)
+-- 发起补全请求 (Request completion)
+local function request_completion(prompt, on_result_callback, filetype)  -- ✅ 增加 filetype 参数
     if not config.enabled then
         debug("FIM补全功能已禁用")
         on_result_callback({})
         return
     end
 
-    local filetype = vim.bo.filetype
-    debug("触发FIM补全 (文件类型: %s)", filetype)
-    debug("准备请求补全，prompt长度: %d", #prompt)
-    debug("发送的 Prompt:\n%s", prompt) -- Log the full prompt for debugging
+    --	debug("触发FIM补全 (文件类型: %s)", filetype)  -- ✅ 使用传入的 filetype
+    --	debug("准备请求补全，prompt长度: %d", #prompt)
+    --	debug("发送的 Prompt:\n%s", prompt)
 
     local curl = require("plenary.curl")
 
@@ -114,21 +160,19 @@ local function request_completion(prompt, on_result_callback)
         },
         max_tokens = config.max_tokens,
         temperature = config.temperature,
-        -- The stop tokens are no longer needed with the new prompt format
-        -- stop = { "<PRE>", "<SUF>", "<MID>", "</MEMORY>" },
     }
 
     curl.post(config.endpoint, {
-        body = vim.fn.json_encode(body),
+        body = vim.json.encode(body),  -- ✅ 使用 vim.json.encode
         headers = {
             ["Content-Type"] = "application/json",
         },
         callback = function(response)
             if response and response.status == 200 then
                 debug("请求成功，状态码: %d", response.status)
-                local data = vim.fn.json_decode(response.body)
+                local data = vim.json.decode(response.body)  -- ✅ 使用 vim.json.decode
                 local text = data.choices and data.choices[1] and data.choices[1].message and data.choices[1].message.content or ""
-                debug("收到补全内容: %s", string.sub(text, 1, 50) .. (#text > 50 and "..." or ""))
+                debug("收到补全内容: %s", tostring(text))
 
                 if text and text ~= "" then
                     add_to_memory(text)
@@ -148,10 +192,13 @@ local function request_completion(prompt, on_result_callback)
 end
 
 -- =========================================================================
--- NEW FUNCTION FOR NVIM-CMP
+-- NVIM-CMP 主函数
 -- =========================================================================
 function M.complete(params, callback)
-    debug("M.complete 被 nvim-cmp 调用") -- Added debug log
+    debug("M.complete 被 nvim-cmp 调用")
+    
+    local current_filetype = vim.bo.filetype  -- ✅ 在异步前捕获 filetype
+    
     local prompt = get_fim_prompt()
     request_completion(prompt, function(completions)
         if not completions or #completions == 0 then
@@ -169,7 +216,7 @@ function M.complete(params, callback)
                 detail = "FIM Completion (Local LLM)",
                 documentation = {
                     kind = "markdown",
-                    value = "```" .. (vim.bo.filetype or "") .. "\n" .. text .. "\n```"
+                    value = "```" .. (current_filetype or "") .. "\n" .. text .. "\n```"  -- ✅ 使用捕获的 filetype
                 },
                 user_data = {
                     source = "fim-plugin",
@@ -178,9 +225,8 @@ function M.complete(params, callback)
         end
 
         callback({ items = cmp_items, isIncomplete = false })
-    end)
+    end, current_filetype)  -- ✅ 传递 filetype
 end
-
 
 function M.clear_memory()
     completion_memory = {}
